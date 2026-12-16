@@ -1,0 +1,715 @@
+From 4ea99bef2a8ae5602f6fea232f9ea951bdc3e511 Mon Sep 17 00:00:00 2001
+From: Joe <joe.guo@ly.com>
+Date: Wed, 16 Dec 2026 16:28:50 +0800
+Subject: [PATCH] feat(executor): allow creating Claude Code executors
+
+Open the creatable client kinds to CLAUDE_CODE across the executor page,
+REST and MCP entries. Claude Code has no platform model catalog, so its
+launch options carry only memory modes and its launch command omits the
+Qoder model flags. Harness/workspace initialization still resolves models
+from the Qoder catalog and therefore stays limited to the Qoder CLI family.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../executor/ExecutorListPage.test.tsx        | 44 +++++++++++--
+ .../features/executor/ExecutorListPage.tsx    | 18 ++++-
+ .../shared/i18n/locales/en-US/executor.json   |  1 +
+ .../shared/i18n/locales/zh-CN/executor.json   |  1 +
+ .../autowonder/common/error/ErrorCode.java    |  2 +-
+ .../ExecutorLaunchOptionsService.java         | 66 +++++++++++++++----
+ .../harness/HarnessPreviewService.java        |  2 +-
+ .../aliyun/autowonder/mcp/McpToolService.java | 20 +++---
+ .../resources/i18n/messages_en_US.properties  |  3 +-
+ .../resources/i18n/messages_zh_CN.properties  |  3 +-
+ .../executor/ExecutorI18nBoundaryTest.java    |  5 +-
+ .../ExecutorLaunchConfigServiceTest.java      |  2 +-
+ .../ExecutorLaunchOptionsServiceTest.java     | 48 ++++++++++++--
+ .../executor/ExecutorServiceTest.java         | 29 +++++++-
+ .../harness/HarnessPreviewServiceTest.java    |  2 +-
+ .../autowonder/mcp/McpToolServiceTest.java    | 20 +++---
+ 16 files changed, 210 insertions(+), 56 deletions(-)
+
+diff --git a/frontend/src/features/executor/ExecutorListPage.test.tsx b/frontend/src/features/executor/ExecutorListPage.test.tsx
+index 8c804cb..5a9661f 100644
+--- a/frontend/src/features/executor/ExecutorListPage.test.tsx
++++ b/frontend/src/features/executor/ExecutorListPage.test.tsx
+@@ -175,6 +175,36 @@ describe('ExecutorListPage', () => {
+     expect(created).toEqual({ name: '<b>我的机器</b>', clientKind: 'QODER_CN_CLI', memoryMode: 'provider-local', maxConcurrentDispatches: 5, model: 'ultimate', reasoningEffort: 'low', contextWindow: '1000000' });
+   }, 15_000);
+ 
++  it('creates a Claude Code executor without Qoder model fields', async () => {
++    await i18n.changeLanguage('zh-CN');
++    const user = userEvent.setup();
++    let created: Record<string, unknown> | undefined;
++    server.use(
++      mockSameNameAgents(), ...mockSquadApis(), mockEmptyExecutors(),
++      http.get('/api/executor-model-catalogs/:provider', () => HttpResponse.json({ success: false, code: '10000', message: 'unavailable' })),
++      http.post('/api/agents/40170/executors', async ({ request }) => {
++        created = await request.json() as Record<string, unknown>;
++        return HttpResponse.json({ success: true, data: { id: 20001, agentId: 40170, ...created, token: 'claude-token', configVersion: 1 } });
++      }),
++    );
++    renderPage();
++    await act(async () => { await user.click(await screen.findByRole('button', { name: '新建执行器' })); });
++    const dialog = await findModalByTitle('新建执行器');
++    await act(async () => { await user.type(within(dialog).getByLabelText('执行器名称'), 'claude-box'); });
++    await act(async () => { await user.click(within(dialog).getByRole('combobox', { name: '归属 Agent' })); });
++    const [agentOption] = await screen.findAllByText(/全栈开发.*开发\+评审双人组/, { selector: '.ant-select-item-option-content' });
++    await act(async () => { await user.click(agentOption); });
++    expect(within(dialog).getByText('Qoder 模型')).toBeInTheDocument();
++    await act(async () => { await user.click(within(dialog).getByRole('button', { name: 'Claude Code' })); });
++    expect(within(dialog).getByRole('button', { name: 'Claude Code' })).toHaveAttribute('aria-pressed', 'true');
++    expect(within(dialog).queryByText('Qoder 模型')).not.toBeInTheDocument();
++    expect(within(dialog).queryByText('推理强度')).not.toBeInTheDocument();
++    expect(within(dialog).getByText(/请在执行机上安装并登录 Claude Code/)).toBeInTheDocument();
++    await act(async () => { await user.click(within(dialog).getByRole('button', { name: 'OK' })); });
++    await screen.findByText('执行器创建成功');
++    expect(created).toEqual({ name: 'claude-box', clientKind: 'CLAUDE_CODE', memoryMode: 'platform', maxConcurrentDispatches: 5 });
++  }, 15_000);
++
+   it('bounds create concurrency through keyboard arrows without spinner controls', async () => {
+     const user = userEvent.setup();
+     server.use(mockSameNameAgents(), ...mockSquadApis(), mockEmptyExecutors());
+@@ -710,7 +740,7 @@ describe('ExecutorListPage', () => {
+     expect(screen.getAllByText('选择 Agent').length).toBeGreaterThanOrEqual(1);
+     expect(screen.getByText('Qoder CLI')).toBeInTheDocument();
+     expect(screen.getByText('Qoder CLI CN')).toBeInTheDocument();
+-    expect(screen.queryByText('Claude Code')).not.toBeInTheDocument();
++    expect(screen.getByText('Claude Code')).toBeInTheDocument();
+     expect(screen.queryByText('Codex CLI')).not.toBeInTheDocument();
+     expect(screen.queryByText('Cursor CLI')).not.toBeInTheDocument();
+     expect(screen.getByText('记忆模式')).toBeInTheDocument();
+@@ -1095,11 +1125,11 @@ describe('ExecutorListPage', () => {
+     expect(isClientKindMissing('CLAUDE_CODE')).toBe(false);
+   });
+ 
+-  it('restricts creatable client kinds to the two Qoder CLIs', () => {
+-    expect(CREATABLE_CLIENT_KINDS.map((kind) => kind.value)).toEqual(['QODER_CN_CLI', 'QODER_CLI']);
++  it('restricts creatable client kinds to the two Qoder CLIs and Claude Code', () => {
++    expect(CREATABLE_CLIENT_KINDS.map((kind) => kind.value)).toEqual(['QODER_CN_CLI', 'QODER_CLI', 'CLAUDE_CODE']);
+   });
+ 
+-  it('offers only Qoder kinds in the create modal while the list keeps rendering legacy kinds', async () => {
++  it('offers Qoder kinds and Claude Code in the create modal while the list keeps rendering legacy kinds', async () => {
+     const user = userEvent.setup();
+     server.use(
+       http.get('/api/agents', () => HttpResponse.json({
+@@ -1108,20 +1138,20 @@ describe('ExecutorListPage', () => {
+       })),
+       http.get('/api/executors', () => HttpResponse.json({
+         success: true, code: '0', message: '', traceId: null,
+-        data: [{ id: 11, agentId: 1, agentName: 'Alpha', name: 'legacy-runner', status: 'OFFLINE', clientKind: 'CLAUDE_CODE', lastConnectIp: null, lastHeartbeat: null, gmtCreate: '2026-07-01' }],
++        data: [{ id: 11, agentId: 1, agentName: 'Alpha', name: 'legacy-runner', status: 'OFFLINE', clientKind: 'CODEX_CLI', lastConnectIp: null, lastHeartbeat: null, gmtCreate: '2026-07-01' }],
+       })),
+     );
+     renderPage();
+     await expandAgentGroup(user, 'Alpha（未编队）');
+ 
+     expect(screen.getByText('legacy-runner')).toBeInTheDocument();
+-    expect(screen.getByText('Claude Code')).toBeInTheDocument();
++    expect(screen.getByText('Codex CLI')).toBeInTheDocument();
+ 
+     await user.click(screen.getByRole('button', { name: /新建执行器/ }));
+     const createDialog = screen.getByRole('dialog', { name: '新建执行器' });
+     expect(within(createDialog).getByText('Qoder CLI')).toBeInTheDocument();
+     expect(within(createDialog).getByText('Qoder CLI CN')).toBeInTheDocument();
+-    expect(within(createDialog).queryByText('Claude Code')).not.toBeInTheDocument();
++    expect(within(createDialog).getByText('Claude Code')).toBeInTheDocument();
+     expect(within(createDialog).queryByText('Codex CLI')).not.toBeInTheDocument();
+     expect(within(createDialog).queryByText('Cursor CLI')).not.toBeInTheDocument();
+   });
+diff --git a/frontend/src/features/executor/ExecutorListPage.tsx b/frontend/src/features/executor/ExecutorListPage.tsx
+index 69c895b..62ceab1 100644
+--- a/frontend/src/features/executor/ExecutorListPage.tsx
++++ b/frontend/src/features/executor/ExecutorListPage.tsx
+@@ -66,8 +66,13 @@ export function isClientKindMissing(kind?: string | null): boolean {
+   return !kind || !kind.trim();
+ }
+ 
+-// 新建执行器仅开放 Qoder 系执行器，其余类型在列表中仍正常展示
+-export const CREATABLE_CLIENT_KINDS = CLIENT_KINDS.filter((k) => isQoderClientKind(k.value));
++// Claude Code 没有平台模型目录：模型由执行机上 Claude Code 自己的登录与配置决定
++export function isClaudeCodeClientKind(kind?: string | null): boolean {
++  return kind === 'CLAUDE_CODE';
++}
++
++// 新建执行器开放 Qoder 系与 Claude Code，其余类型在列表中仍正常展示
++export const CREATABLE_CLIENT_KINDS = CLIENT_KINDS.filter((k) => isQoderClientKind(k.value) || isClaudeCodeClientKind(k.value));
+ 
+ const EXECUTORS_VIEW_STORAGE_KEY = 'autowonder.executors.view';
+ const EXECUTORS_VIEW_OPTIONS = ['agent', 'squad'] as const;
+@@ -699,7 +704,11 @@ export function ExecutorListPage() {
+     // 启动配置随执行器一并落库，响应回显的就是数据库保存下来的值
+     mutationFn: ({ agentId, name, clientKind: kind, memoryMode, maxConcurrentDispatches, model, reasoningEffort, contextWindow }:
+       CreateExecutorFormValues) =>
+-      createExecutor(agentId, { name, clientKind: kind, memoryMode, maxConcurrentDispatches, model, reasoningEffort, contextWindow }),
++      createExecutor(agentId, {
++        name, clientKind: kind, memoryMode, maxConcurrentDispatches,
++        // 隐藏的 Qoder 模型字段仍保留初始值：非 Qoder 类型绝不提交，避免把 Qoder 模型 ID 带给其他客户端
++        ...(isQoderClientKind(kind) ? { model, reasoningEffort, contextWindow } : {}),
++      }),
+     onSuccess: (data) => {
+       setTokenResult(data);
+       setCreateModalOpen(false);
+@@ -1350,6 +1359,9 @@ export function ExecutorListPage() {
+           <Form.Item label={t('clientKind')} name="clientKind" rules={[{ required: true, message: t('selectType') }]}>
+             <ClientKindSelect />
+           </Form.Item>
++          {isClaudeCodeClientKind(clientKind) && (
++            <Alert type="info" showIcon style={{ marginBottom: 16 }} message={t('claudeCodeHelp')} />
++          )}
+           <div className="executor-form-row">
+             {/* ponytail: typing/keyboard retained; restore pointer controls when rc-input-number supports localized handler labels. */}
+             <Form.Item label={t('maxConcurrent')} name="maxConcurrentDispatches"
+diff --git a/frontend/src/shared/i18n/locales/en-US/executor.json b/frontend/src/shared/i18n/locales/en-US/executor.json
+index c222fde..36f3cd3 100644
+--- a/frontend/src/shared/i18n/locales/en-US/executor.json
++++ b/frontend/src/shared/i18n/locales/en-US/executor.json
+@@ -200,6 +200,7 @@
+   "reasonNone": "None",
+   "close": "Close",
+   "required": "Select this option",
++  "claudeCodeHelp": "Claude Code executors do not use the platform model catalog. Install and sign in to Claude Code on the executor machine; its local configuration chooses the model and reasoning effort. The Runtime version must support --provider claude.",
+   "clientChoice": "Choose client type",
+   "scheduled_one": "Command sent to {{count}} Executor",
+   "upToDateCount_one": "{{count}} Executor already up to date",
+diff --git a/frontend/src/shared/i18n/locales/zh-CN/executor.json b/frontend/src/shared/i18n/locales/zh-CN/executor.json
+index a4c89c9..811a917 100644
+--- a/frontend/src/shared/i18n/locales/zh-CN/executor.json
++++ b/frontend/src/shared/i18n/locales/zh-CN/executor.json
+@@ -200,6 +200,7 @@
+   "reasonNone": "无",
+   "close": "关闭",
+   "required": "请选择此项",
++  "claudeCodeHelp": "Claude Code 执行器不使用平台模型目录：请在执行机上安装并登录 Claude Code，模型与推理强度由执行机本地配置决定。所用 Runtime 版本需要支持 --provider claude。",
+   "clientChoice": "选择客户端类型",
+   "restartSystemRequested": "已发送，等待客户端响应",
+   "restartSystemSendFailed": "发送失败，请稍后重试",
+diff --git a/src/main/java/com/aliyun/autowonder/common/error/ErrorCode.java b/src/main/java/com/aliyun/autowonder/common/error/ErrorCode.java
+index 469124b..292321e 100644
+--- a/src/main/java/com/aliyun/autowonder/common/error/ErrorCode.java
++++ b/src/main/java/com/aliyun/autowonder/common/error/ErrorCode.java
+@@ -122,7 +122,7 @@ public enum ErrorCode {
+     EXECUTOR_LAUNCH_CONFIG_INCOMPLETE("17007", "执行器启动配置不完整，请先保存启动配置后再生成命令"),
+     EXECUTOR_LAUNCH_CONFIG_OVERRIDE_REJECTED("17008",
+             "启动配置以数据库为准，不支持临时覆盖；请调用 autowonder.update_executor_launch_config 修改后再生成命令"),
+-    EXECUTOR_CLIENT_KIND_INVALID("17009", "客户端类型不合法，仅支持 QODER_CLI/QODER_CN_CLI"),
++    EXECUTOR_CLIENT_KIND_INVALID("17009", "客户端类型不合法，仅支持 QODER_CLI/QODER_CN_CLI/CLAUDE_CODE"),
+     ARTIFACT_NOT_FOUND("17010", "产物不存在"),
+     EXECUTOR_CLIENT_KIND_MISSING("17011", "执行器缺少客户端类型，无法生成启动命令"),
+     PACKAGE_BUILD_FAILED("17020", "任务包打包失败"),
+diff --git a/src/main/java/com/aliyun/autowonder/executor/ExecutorLaunchOptionsService.java b/src/main/java/com/aliyun/autowonder/executor/ExecutorLaunchOptionsService.java
+index 40e3d4b..f093112 100644
+--- a/src/main/java/com/aliyun/autowonder/executor/ExecutorLaunchOptionsService.java
++++ b/src/main/java/com/aliyun/autowonder/executor/ExecutorLaunchOptionsService.java
+@@ -29,6 +29,7 @@ public class ExecutorLaunchOptionsService {
+ 
+     public static final String CLIENT_KIND_QODER_CLI = "QODER_CLI";
+     public static final String CLIENT_KIND_QODER_CN_CLI = "QODER_CN_CLI";
++    public static final String CLIENT_KIND_CLAUDE_CODE = "CLAUDE_CODE";
+     public static final String PROVIDER_QODER = "qoder";
+     public static final String PROVIDER_QODER_CN = "qodercn";
+     public static final String PROVIDER_CLAUDE = "claude";
+@@ -51,10 +52,22 @@ public class ExecutorLaunchOptionsService {
+     public static final String ULTIMATE_MODEL = "ultimate";
+     public static final String ULTIMATE_REASONING_EFFORT = "high";
+ 
+-    /** Client kinds an operator may create; the page hides every other kind from the create form. */
++    /**
++     * Client kinds an operator may create; the page hides every other kind from the create form. Claude Code has no
++     * platform model catalog: the executor machine's own Claude Code login and settings choose the model.
++     */
+     private static final List<SelectOptionVO> CREATABLE_CLIENT_KINDS = List.of(
+             new SelectOptionVO(CLIENT_KIND_QODER_CLI, "Qoder CLI", "国际版 Qoder CLI 执行器"),
+-            new SelectOptionVO(CLIENT_KIND_QODER_CN_CLI, "Qoder CLI CN", "国内版 Qoder CLI 执行器"));
++            new SelectOptionVO(CLIENT_KIND_QODER_CN_CLI, "Qoder CLI CN", "国内版 Qoder CLI 执行器"),
++            new SelectOptionVO(CLIENT_KIND_CLAUDE_CODE, "Claude Code", "Claude Code 执行器（模型由执行机本地配置决定）"));
++
++    /** The kinds harness onboarding can create: it resolves every role's model from the Qoder provider catalog. */
++    private static final List<String> HARNESS_CLIENT_KIND_VALUES = List.of(CLIENT_KIND_QODER_CLI, CLIENT_KIND_QODER_CN_CLI);
++
++    private static final Map<String, String> CLIENT_KIND_DESCRIPTION_KEYS = Map.of(
++            CLIENT_KIND_QODER_CLI, "executor.option.client.qoder_cli.description",
++            CLIENT_KIND_QODER_CN_CLI, "executor.option.client.qoder_cn_cli.description",
++            CLIENT_KIND_CLAUDE_CODE, "executor.option.client.claude_code.description");
+ 
+     private static final Map<String, String> PROVIDER_BY_CLIENT_KIND;
+ 
+@@ -62,7 +75,7 @@ public class ExecutorLaunchOptionsService {
+         Map<String, String> providers = new LinkedHashMap<>();
+         providers.put(CLIENT_KIND_QODER_CN_CLI, PROVIDER_QODER_CN);
+         providers.put(CLIENT_KIND_QODER_CLI, PROVIDER_QODER);
+-        providers.put("CLAUDE_CODE", PROVIDER_CLAUDE);
++        providers.put(CLIENT_KIND_CLAUDE_CODE, PROVIDER_CLAUDE);
+         providers.put("CODEX_CLI", PROVIDER_CODEX);
+         providers.put("CURSOR_CLI", PROVIDER_CURSOR);
+         PROVIDER_BY_CLIENT_KIND = Map.copyOf(providers);
+@@ -113,8 +126,7 @@ public class ExecutorLaunchOptionsService {
+ 
+     public static List<SelectOptionVO> creatableClientKinds() {
+         return CREATABLE_CLIENT_KINDS.stream().map(option -> new SelectOptionVO(option.getValue(),
+-                option.getLabel(), SystemMessages.render(CLIENT_KIND_QODER_CLI.equals(option.getValue())
+-                        ? "executor.option.client.qoder_cli.description" : "executor.option.client.qoder_cn_cli.description",
++                option.getLabel(), SystemMessages.render(CLIENT_KIND_DESCRIPTION_KEYS.get(option.getValue()),
+                 null, option.getDescription()))).toList();
+     }
+ 
+@@ -122,6 +134,10 @@ public class ExecutorLaunchOptionsService {
+         return values(CREATABLE_CLIENT_KINDS);
+     }
+ 
++    public static List<String> harnessClientKindValues() {
++        return HARNESS_CLIENT_KIND_VALUES;
++    }
++
+     public static List<String> memoryModeValues() {
+         return values(MEMORY_MODES);
+     }
+@@ -161,7 +177,21 @@ public class ExecutorLaunchOptionsService {
+ 
+     public static boolean isCreatableClientKind(String clientKind) {
+         String canonical = canonicalClientKind(clientKind);
+-        return CLIENT_KIND_QODER_CLI.equals(canonical) || CLIENT_KIND_QODER_CN_CLI.equals(canonical);
++        return canonical != null && creatableClientKindValues().contains(canonical);
++    }
++
++    /**
++     * The gate for harness onboarding, which picks each role's model from the Qoder provider catalog and therefore
++     * cannot provision a kind without one.
++     */
++    public String requireHarnessClientKind(String clientKind) {
++        String canonical = canonicalClientKind(clientKind);
++        if (canonical == null || !HARNESS_CLIENT_KIND_VALUES.contains(canonical)) {
++            throw BizException.keyed(ErrorCode.MCP_TOOL_ARGUMENT_INVALID, "executor.option.only_supported",
++                    new Object[]{"clientKind", String.join("/", HARNESS_CLIENT_KIND_VALUES)},
++                    "clientKind 仅支持 " + String.join("/", HARNESS_CLIENT_KIND_VALUES));
++        }
++        return canonical;
+     }
+ 
+     /**
+@@ -170,20 +200,26 @@ public class ExecutorLaunchOptionsService {
+      */
+     public ExecutorLaunchOptionsVO launchOptions(long tenantId, String clientKind) {
+         String canonical = requireCreatableClientKind(clientKind);
+-        // requireCreatableClientKind already limits the provider to the Qoder family, so a catalog always applies.
+         String provider = resolveProvider(canonical);
+-        ProviderModelCatalogVO catalog = liveCatalog(tenantId, provider);
+-        List<SelectOptionVO> models = catalog == null ? fallbackModels() : toOptions(catalog.getModels());
+         ExecutorLaunchOptionsVO vo = new ExecutorLaunchOptionsVO();
+         vo.setClientKind(canonical);
+         vo.setProvider(provider);
++        if (!isQoderFamily(provider)) {
++            // No platform catalog: the launch command carries no model flags, so only the memory modes apply.
++            vo.setModels(List.of());
++            vo.setReasoningEfforts(List.of());
++            vo.setContextWindows(List.of());
++            vo.setMemoryModes(memoryModeOptions());
++            vo.setDefaultMemoryMode(DEFAULT_MEMORY_MODE);
++            return vo;
++        }
++        ProviderModelCatalogVO catalog = liveCatalog(tenantId, provider);
++        List<SelectOptionVO> models = catalog == null ? fallbackModels() : toOptions(catalog.getModels());
+         vo.setModels(models);
+         vo.setReasoningEfforts(REASONING_EFFORTS.stream().map(option -> SelectOptionVO.of(option.getValue(),
+                 SystemMessages.render("executor.option.reasoning." + option.getValue(), null, option.getLabel()))).toList());
+         vo.setContextWindows(CONTEXT_WINDOWS.stream().map(option -> SelectOptionVO.of(option.getValue(), option.getLabel())).toList());
+-        vo.setMemoryModes(MEMORY_MODES.stream().map(option -> new SelectOptionVO(option.getValue(),
+-                SystemMessages.render("executor.option.memory." + option.getValue().replace('-', '_') + ".label", null, option.getLabel()),
+-                SystemMessages.render("executor.option.memory." + option.getValue().replace('-', '_') + ".description", null, option.getDescription()))).toList());
++        vo.setMemoryModes(memoryModeOptions());
+         vo.setDefaultModel(chooseModel(models, DEFAULT_MODEL));
+         vo.setDefaultCreateModel(chooseModel(models, AUTO_MODEL));
+         vo.setDefaultReasoningEffort(defaultReasoningEffort(vo.getDefaultModel()));
+@@ -193,6 +229,12 @@ public class ExecutorLaunchOptionsService {
+         return vo;
+     }
+ 
++    private static List<SelectOptionVO> memoryModeOptions() {
++        return MEMORY_MODES.stream().map(option -> new SelectOptionVO(option.getValue(),
++                SystemMessages.render("executor.option.memory." + option.getValue().replace('-', '_') + ".label", null, option.getLabel()),
++                SystemMessages.render("executor.option.memory." + option.getValue().replace('-', '_') + ".description", null, option.getDescription()))).toList();
++    }
++
+     /**
+      * The catalog Redis refreshes automatically for one workspace and provider, or null while that workspace has no
+      * usable snapshot, so a caller can report "no live ids yet" instead of passing the built-in fallback list off as
+diff --git a/src/main/java/com/aliyun/autowonder/harness/HarnessPreviewService.java b/src/main/java/com/aliyun/autowonder/harness/HarnessPreviewService.java
+index d47376a..43c3f37 100644
+--- a/src/main/java/com/aliyun/autowonder/harness/HarnessPreviewService.java
++++ b/src/main/java/com/aliyun/autowonder/harness/HarnessPreviewService.java
+@@ -50,7 +50,7 @@ public class HarnessPreviewService {
+         if (expectedVersion != null && !expectedVersion.equals(onboarding.getVersion())) {
+             throw new BizException(ErrorCode.HARNESS_ONBOARDING_VERSION_CONFLICT);
+         }
+-        String clientKind = launchOptions.requireCreatableClientKind(
++        String clientKind = launchOptions.requireHarnessClientKind(
+                 requiredText(WorkspaceOnboardingService.stringArg(args, "clientKind"), "clientKind"));
+         String templateKey = firstNonNull(WorkspaceOnboardingService.stringArg(args, "templateId"),
+                 onboarding.getTemplateKey());
+diff --git a/src/main/java/com/aliyun/autowonder/mcp/McpToolService.java b/src/main/java/com/aliyun/autowonder/mcp/McpToolService.java
+index 4e731d5..abe4ee5 100644
+--- a/src/main/java/com/aliyun/autowonder/mcp/McpToolService.java
++++ b/src/main/java/com/aliyun/autowonder/mcp/McpToolService.java
+@@ -1797,8 +1797,8 @@ public class McpToolService {
+                         schema(required("id"),
+                                 prop("id", "integer", "Required. Executor id."))),
+                 tool(LIST_EXECUTOR_CLIENT_KINDS, "List the executor client kinds an operator may create. "
+-                        + "Only the Qoder CLI family is offered, exactly like the executor page's create dialog; "
+-                        + "legacy kinds such as CLAUDE_CODE still appear in autowonder.list_executors "
++                        + "The Qoder CLI family and Claude Code are offered, exactly like the executor page's create dialog; "
++                        + "legacy kinds such as CODEX_CLI still appear in autowonder.list_executors "
+                         + "but cannot be created.",
+                         schema()),
+                 tool(GET_EXECUTOR_LAUNCH_OPTIONS, "Get every selectable launch value the executor page offers for one "
+@@ -1807,12 +1807,13 @@ public class McpToolService {
+                         + "pre-fills. Values are assembled server-side, so never hardcode them.",
+                         schema(required("clientKind"),
+                                 enumProp("clientKind", ExecutorLaunchOptionsService.creatableClientKindValues(),
+-                                        "Required. Executor client kind; only the Qoder CLI family is supported."))),
++                                        "Required. Executor client kind. Claude Code has no platform model catalog, so its "
++                                                + "models, reasoning efforts and context windows are empty."))),
+                 tool(CREATE_EXECUTOR, "Create an executor for a digital worker and persist its launch config. "
+                         + "Administrators also receive the one-time plaintext token; other callers get token=null and "
+                         + "ask an administrator to fetch it with autowonder.get_executor_token. Validation and "
+                         + "defaults match the executor page's create "
+-                        + "dialog: agentId and name are required, clientKind is limited to the Qoder CLI family, and "
++                        + "dialog: agentId and name are required, clientKind is limited to the Qoder CLI family or Claude Code, and "
+                         + "memoryMode, model, reasoningEffort and contextWindow are saved on the new row in the same "
+                         + "transaction. An omitted value takes the same default that dialog pre-fills; an id you pass "
+                         + "explicitly that the provider catalog no longer offers is rejected rather than silently "
+@@ -1822,7 +1823,8 @@ public class McpToolService {
+                                 prop("agentId", "integer", "Required. Owning digital worker id."),
+                                 prop("name", "string", "Required. Executor name, e.g. dev-machine-01."),
+                                 enumProp("clientKind", ExecutorLaunchOptionsService.creatableClientKindValues(),
+-                                        "Required. Executor client kind; only the Qoder CLI family can be created."),
++                                        "Required. Executor client kind. For CLAUDE_CODE omit model, reasoningEffort and "
++                                                + "contextWindow: the executor machine's Claude Code chooses the model."),
+                                 prop("maxConcurrentDispatches", "integer", "Optional. Integer from 1 to 10. Defaults to 5 on create; omitted updates preserve the current value. Use the new launch command to apply."),
+                                 enumProp("memoryMode", ExecutorLaunchOptionsService.memoryModeValues(),
+                                         "Optional. Memory mode to persist; defaults to platform, the value the page "
+@@ -1861,7 +1863,7 @@ public class McpToolService {
+                         + "explicitly instead of being substituted, and the response returns what the database now "
+                         + "holds. Changing the config never restarts a running executor. Legacy executors created "
+                         + "before client kinds were enforced have a missing kind: for those pass clientKind "
+-                        + "(QODER_CLI or QODER_CN_CLI) so the kind and the config are persisted together; executors "
++                        + "(QODER_CLI, QODER_CN_CLI or CLAUDE_CODE) so the kind and the config are persisted together; executors "
+                         + "that already have a kind refuse a different one.",
+                         schema(required("id", "version"),
+                                 prop("id", "integer", "Required. Executor id."),
+@@ -1871,7 +1873,7 @@ public class McpToolService {
+                                         + "autowonder.get_executor_launch_config; a stale version is a conflict."),
+                                 prop("runtimeVersion", "string", "Optional. Pin a stable release version; pass an empty string to clear the pin and follow platform automatic upgrades. Omitted preserves the current version policy."),
+                                 enumProp("clientKind", ExecutorLaunchOptionsService.creatableClientKindValues(),
+-                                        "Optional. QODER_CLI or QODER_CN_CLI, only for an executor whose client kind "
++                                        "Optional. QODER_CLI, QODER_CN_CLI or CLAUDE_CODE, only for an executor whose client kind "
+                                         + "is missing (legacy rows created before client kinds were enforced); it is "
+                                         + "persisted with the config in the same write. Required for such executors "
+                                         + "and refused when it differs from the kind an executor already has."),
+@@ -1958,7 +1960,7 @@ public class McpToolService {
+                                 prop("templateId", "string", "Optional. Draft template id."),
+                                 prop("version", "string", "Optional. Expected template version."),
+                                 prop("sha256", "string", "Optional. Expected template digest."),
+-                                enumProp("clientKind", ExecutorLaunchOptionsService.creatableClientKindValues(), "Required. Customer-selected client."),
++                                enumProp("clientKind", ExecutorLaunchOptionsService.harnessClientKindValues(), "Required. Customer-selected client."),
+                                 objectProp("variableValues", Map.of("type", "object", "additionalProperties", Map.of("type", "string")),
+                                         "Required. All full template tokens mapped to final values."),
+                                 objectProp("modelOverrides", Map.of("type", "object", "additionalProperties", true), "Optional role model overrides."),
+@@ -1996,7 +1998,7 @@ public class McpToolService {
+                                 prop("templateId", "string", "Optional. Template id; defaults to the draft's choice."),
+                                 prop("version", "string", "Optional. Expected template version."),
+                                 prop("sha256", "string", "Optional. Expected template digest."),
+-                                enumProp("clientKind", ExecutorLaunchOptionsService.creatableClientKindValues(),
++                                enumProp("clientKind", ExecutorLaunchOptionsService.harnessClientKindValues(),
+                                         "Required. QODER_CLI or QODER_CN_CLI; ask the customer, never infer it."),
+                                 objectProp("variableValues", Map.of("type", "object", "additionalProperties",
+                                                 Map.of("type", "string")),
+diff --git a/src/main/resources/i18n/messages_en_US.properties b/src/main/resources/i18n/messages_en_US.properties
+index d5b5901..40b3732 100644
+--- a/src/main/resources/i18n/messages_en_US.properties
++++ b/src/main/resources/i18n/messages_en_US.properties
+@@ -118,7 +118,7 @@ error.executor_launch_config_version_conflict=Launch configuration has changed.
+ error.executor_launch_config_model_invalid=Model is unavailable. Select another model
+ error.executor_launch_config_incomplete=Executor launch configuration is incomplete. Save it before generating a command
+ error.executor_launch_config_override_rejected=Launch configuration comes from the database and cannot be overridden temporarily; call autowonder.update_executor_launch_config before generating a command
+-error.executor_client_kind_invalid=Invalid client type; only QODER_CLI/QODER_CN_CLI are supported
++error.executor_client_kind_invalid=Invalid client type; only QODER_CLI/QODER_CN_CLI/CLAUDE_CODE are supported
+ error.artifact_not_found=Artifact not found
+ error.executor_client_kind_missing=Executor client type is missing; a launch command cannot be generated
+ error.package_build_failed=Task package build failed
+@@ -316,6 +316,7 @@ executor.launch.version_required=version is required. Read it from {0}.
+ executor.launch.concurrency_invalid=maxConcurrentDispatches must be an integer from 1 to 10.
+ executor.option.client.qoder_cli.description=International Qoder CLI Executor
+ executor.option.client.qoder_cn_cli.description=China Qoder CLI Executor
++executor.option.client.claude_code.description=Claude Code Executor (the executor machine's local configuration chooses the model)
+ executor.option.memory.platform.label=Platform memory (recommended)
+ executor.option.memory.platform.description=AutoWonder supplies platform memory
+ executor.option.memory.provider_local.label=Local Agent memory
+diff --git a/src/main/resources/i18n/messages_zh_CN.properties b/src/main/resources/i18n/messages_zh_CN.properties
+index f3237cc..d0ef937 100644
+--- a/src/main/resources/i18n/messages_zh_CN.properties
++++ b/src/main/resources/i18n/messages_zh_CN.properties
+@@ -118,7 +118,7 @@ error.executor_launch_config_version_conflict=启动配置已被修改，请刷
+ error.executor_launch_config_model_invalid=模型不可用，请重新选择
+ error.executor_launch_config_incomplete=执行器启动配置不完整，请先保存启动配置后再生成命令
+ error.executor_launch_config_override_rejected=启动配置以数据库为准，不支持临时覆盖；请调用 autowonder.update_executor_launch_config 修改后再生成命令
+-error.executor_client_kind_invalid=客户端类型不合法，仅支持 QODER_CLI/QODER_CN_CLI
++error.executor_client_kind_invalid=客户端类型不合法，仅支持 QODER_CLI/QODER_CN_CLI/CLAUDE_CODE
+ error.artifact_not_found=产物不存在
+ error.executor_client_kind_missing=执行器缺少客户端类型，无法生成启动命令
+ error.package_build_failed=任务包打包失败
+@@ -316,6 +316,7 @@ executor.launch.version_required=version 必填，取自 {0}
+ executor.launch.concurrency_invalid=maxConcurrentDispatches 必须为 1 到 10 的整数
+ executor.option.client.qoder_cli.description=国际版 Qoder CLI 执行器
+ executor.option.client.qoder_cn_cli.description=国内版 Qoder CLI 执行器
++executor.option.client.claude_code.description=Claude Code 执行器（模型由执行机本地配置决定）
+ executor.option.memory.platform.label=平台记忆（推荐）
+ executor.option.memory.platform.description=由 AutoWonder 注入平台记忆
+ executor.option.memory.provider_local.label=本机 Agent 记忆
+diff --git a/src/test/java/com/aliyun/autowonder/executor/ExecutorI18nBoundaryTest.java b/src/test/java/com/aliyun/autowonder/executor/ExecutorI18nBoundaryTest.java
+index ee9bb04..61e44e4 100644
+--- a/src/test/java/com/aliyun/autowonder/executor/ExecutorI18nBoundaryTest.java
++++ b/src/test/java/com/aliyun/autowonder/executor/ExecutorI18nBoundaryTest.java
+@@ -73,8 +73,9 @@ class ExecutorI18nBoundaryTest {
+         boundary(() -> options.resolveReasoningEffort("auto", "ultra"), "27003", 200,
+                 "reasoningEffort 仅支持 max/xhigh/high/medium/low/none", "reasoningEffort only supports max/xhigh/high/medium/low/none.");
+         for (ErrorCode code : List.of(ErrorCode.EXECUTOR_CLIENT_KIND_INVALID, ErrorCode.MCP_TOOL_ARGUMENT_INVALID)) {
+-            boundary(() -> ExecutorLaunchOptionsService.requireCreatableClientKind("CLAUDE_CODE", code), code.getCode(), 200,
+-                    "clientKind 仅支持 QODER_CLI/QODER_CN_CLI", "clientKind only supports QODER_CLI/QODER_CN_CLI.");
++            boundary(() -> ExecutorLaunchOptionsService.requireCreatableClientKind("CODEX_CLI", code), code.getCode(), 200,
++                    "clientKind 仅支持 QODER_CLI/QODER_CN_CLI/CLAUDE_CODE",
++                    "clientKind only supports QODER_CLI/QODER_CN_CLI/CLAUDE_CODE.");
+         }
+     }
+ 
+diff --git a/src/test/java/com/aliyun/autowonder/executor/ExecutorLaunchConfigServiceTest.java b/src/test/java/com/aliyun/autowonder/executor/ExecutorLaunchConfigServiceTest.java
+index 3619211..f3f0599 100644
+--- a/src/test/java/com/aliyun/autowonder/executor/ExecutorLaunchConfigServiceTest.java
++++ b/src/test/java/com/aliyun/autowonder/executor/ExecutorLaunchConfigServiceTest.java
+@@ -477,7 +477,7 @@ class ExecutorLaunchConfigServiceTest {
+         when(executorDao.findById(9L)).thenReturn(executor(9L, null, null, 1));
+ 
+         BizException ex = assertThrows(BizException.class, () -> service.updateConfig(9L, TENANT,
+-                recoveryReq("CLAUDE_CODE", 1, "platform", "qmodel_38max", "medium", "260000"), USER));
++                recoveryReq("CODEX_CLI", 1, "platform", "qmodel_38max", "medium", "260000"), USER));
+         assertEquals("17009", ex.getCode());
+         verify(executorDao, never()).updateLaunchConfig(anyLong(), anyLong(), anyString(), anyInt(), anyLong());
+         verify(executorDao, never()).updateLaunchConfigWithClientKind(anyLong(), anyLong(), anyString(), anyString(),
+diff --git a/src/test/java/com/aliyun/autowonder/executor/ExecutorLaunchOptionsServiceTest.java b/src/test/java/com/aliyun/autowonder/executor/ExecutorLaunchOptionsServiceTest.java
+index 741ea55..768f53e 100644
+--- a/src/test/java/com/aliyun/autowonder/executor/ExecutorLaunchOptionsServiceTest.java
++++ b/src/test/java/com/aliyun/autowonder/executor/ExecutorLaunchOptionsServiceTest.java
+@@ -130,15 +130,46 @@ class ExecutorLaunchOptionsServiceTest {
+ 
+     @Test
+     void launchOptionsRejectsClientKindsTheCreateFormHides() {
+-        for (String clientKind : new String[]{"CLAUDE_CODE", "CODEX_CLI", "CURSOR_CLI", "QODER_WEB", null, " "}) {
++        for (String clientKind : new String[]{"CODEX_CLI", "CURSOR_CLI", "QODER_WEB", null, " "}) {
+             BizException ex = assertThrows(BizException.class, () -> service.launchOptions(WORKSPACE, clientKind),
+                     String.valueOf(clientKind));
+             assertEquals("27003", ex.getCode(), String.valueOf(clientKind));
+-            assertTrue(ex.getMessage().contains("clientKind 仅支持 QODER_CLI/QODER_CN_CLI"), ex.getMessage());
++            assertTrue(ex.getMessage().contains("clientKind 仅支持 QODER_CLI/QODER_CN_CLI/CLAUDE_CODE"), ex.getMessage());
+         }
+         verify(modelCatalogService, never()).read(anyLong(), anyString());
+     }
+ 
++    @Test
++    void launchOptionsForClaudeCodeOfferOnlyMemoryModesAndNeverReadACatalog() {
++        ExecutorLaunchOptionsVO vo = service.launchOptions(WORKSPACE, " claude_code ");
++
++        assertEquals("CLAUDE_CODE", vo.getClientKind());
++        assertEquals("claude", vo.getProvider());
++        assertEquals(List.of(), vo.getModels());
++        assertEquals(List.of(), vo.getReasoningEfforts());
++        assertEquals(List.of(), vo.getContextWindows());
++        assertEquals(List.of("platform", "provider-local", "none"), values(vo.getMemoryModes()));
++        assertEquals("platform", vo.getDefaultMemoryMode());
++        assertNull(vo.getDefaultModel());
++        assertNull(vo.getDefaultCreateModel());
++        assertNull(vo.getDefaultReasoningEffort());
++        assertNull(vo.getDefaultContextWindow());
++        verify(modelCatalogService, never()).read(anyLong(), anyString());
++    }
++
++    @Test
++    void harnessOnboardingStillAcceptsOnlyTheQoderCliFamily() {
++        assertEquals("QODER_CN_CLI", service.requireHarnessClientKind(" qoder_cn_cli "));
++        assertEquals(List.of("QODER_CLI", "QODER_CN_CLI"), ExecutorLaunchOptionsService.harnessClientKindValues());
++        for (String clientKind : new String[]{"CLAUDE_CODE", "CODEX_CLI", null, " "}) {
++            BizException ex = assertThrows(BizException.class, () -> service.requireHarnessClientKind(clientKind),
++                    String.valueOf(clientKind));
++            assertEquals("27003", ex.getCode(), String.valueOf(clientKind));
++            assertTrue(ex.getMessage().contains("clientKind 仅支持 QODER_CLI/QODER_CN_CLI"), ex.getMessage());
++            assertFalse(ex.getMessage().contains("CLAUDE_CODE"), ex.getMessage());
++        }
++    }
++
+     @Test
+     void launchOptionsAlwaysOffersTheSameMemoryReasoningAndContextChoices() {
+         when(modelCatalogService.read(anyLong(), anyString())).thenReturn(new ProviderModelCatalogVO("qoder", List.of(), null));
+@@ -154,13 +185,16 @@ class ExecutorLaunchOptionsServiceTest {
+     }
+ 
+     @Test
+-    void creatableClientKindsExposeOnlyTheQoderCliFamily() {
+-        assertEquals(List.of("QODER_CLI", "QODER_CN_CLI"), ExecutorLaunchOptionsService.creatableClientKindValues());
+-        assertEquals(List.of("Qoder CLI", "Qoder CLI CN"),
++    void creatableClientKindsExposeTheQoderCliFamilyAndClaudeCode() {
++        assertEquals(List.of("QODER_CLI", "QODER_CN_CLI", "CLAUDE_CODE"),
++                ExecutorLaunchOptionsService.creatableClientKindValues());
++        assertEquals(List.of("Qoder CLI", "Qoder CLI CN", "Claude Code"),
+                 ExecutorLaunchOptionsService.creatableClientKinds().stream()
+                         .map(SelectOptionVO::getLabel).toList());
+         assertEquals("国际版 Qoder CLI 执行器",
+                 ExecutorLaunchOptionsService.creatableClientKinds().get(0).getDescription());
++        assertEquals("Claude Code 执行器（模型由执行机本地配置决定）",
++                ExecutorLaunchOptionsService.creatableClientKinds().get(2).getDescription());
+     }
+ 
+     @Test
+@@ -189,7 +223,9 @@ class ExecutorLaunchOptionsServiceTest {
+         assertNull(ExecutorLaunchOptionsService.canonicalClientKind("QODER_WEB"));
+         assertNull(ExecutorLaunchOptionsService.canonicalClientKind(null));
+         assertTrue(ExecutorLaunchOptionsService.isCreatableClientKind("Qoder_Cn_Cli"));
+-        assertFalse(ExecutorLaunchOptionsService.isCreatableClientKind("CLAUDE_CODE"));
++        assertTrue(ExecutorLaunchOptionsService.isCreatableClientKind("claude_code"));
++        assertFalse(ExecutorLaunchOptionsService.isCreatableClientKind("CODEX_CLI"));
++        assertFalse(ExecutorLaunchOptionsService.isCreatableClientKind("CURSOR_CLI"));
+         assertTrue(ExecutorLaunchOptionsService.isQoderFamily("qoder"));
+         assertTrue(ExecutorLaunchOptionsService.isQoderFamily("qodercn"));
+         assertFalse(ExecutorLaunchOptionsService.isQoderFamily("claude"));
+diff --git a/src/test/java/com/aliyun/autowonder/executor/ExecutorServiceTest.java b/src/test/java/com/aliyun/autowonder/executor/ExecutorServiceTest.java
+index 76b5c47..c48868d 100644
+--- a/src/test/java/com/aliyun/autowonder/executor/ExecutorServiceTest.java
++++ b/src/test/java/com/aliyun/autowonder/executor/ExecutorServiceTest.java
+@@ -136,6 +136,30 @@ class ExecutorServiceTest {
+                 "QODER_CN_CLI".equals(e.getClientKind())));
+     }
+ 
++    @Test
++    void create_persists_a_claude_code_executor_with_only_memory_and_concurrency() {
++        doAnswer(inv -> { ((ExecutorDO) inv.getArgument(0)).setId(1L); return null; })
++                .when(executorDao).insert(any());
++        when(tokenService.issue(1L))
++                .thenReturn(new TokenService.IssuedToken("plain-claude", "sha256:claudebeef"));
++        CreateExecutorRequest req = new CreateExecutorRequest();
++        req.setName("claude-cli");
++        req.setClientKind("claude_code");
++        req.setModel("auto");
++        req.setReasoningEffort("high");
++        req.setContextWindow("1000000");
++
++        IssuedExecutorVO vo = service.create(5L, req, 100L, 7L);
++
++        // Claude Code picks its model on the executor machine, so Qoder model values are never persisted for it.
++        verify(executorDao).insert(argThat((ExecutorDO e) -> "CLAUDE_CODE".equals(e.getClientKind())
++                && "{\"memoryMode\":\"platform\",\"maxConcurrentDispatches\":5}".equals(e.getLaunchConfig())));
++        assertEquals("CLAUDE_CODE", vo.getClientKind());
++        assertNull(vo.getModel());
++        assertNull(vo.getReasoningEffort());
++        assertNull(vo.getContextWindow());
++    }
++
+     @Test
+     void create_persists_the_dialog_defaults_when_no_launch_value_is_passed() {
+         doAnswer(inv -> { ((ExecutorDO) inv.getArgument(0)).setId(1L); return null; })
+@@ -215,11 +239,10 @@ class ExecutorServiceTest {
+ 
+     @Test
+     void create_non_creatable_client_kind_is_rejected_like_the_mcp_entry() {
+-        // 工单要求 REST 与 MCP 创建入口校验一致：非 Qoder 系类型不再允许经 REST 落库。
+-        // 旧行为是创建成功且启动配置只存记忆模式，与 MCP 入口不一致，本次修复消除。
++        // 工单要求 REST 与 MCP 创建入口校验一致：可创建集合（Qoder 系与 Claude Code）以外的类型不允许经 REST 落库。
+         CreateExecutorRequest req = new CreateExecutorRequest();
+         req.setName("legacy-cli");
+-        req.setClientKind("CLAUDE_CODE");
++        req.setClientKind("CODEX_CLI");
+         req.setMemoryMode("provider-local");
+ 
+         BizException ex = assertThrows(BizException.class, () -> service.create(5L, req, 100L, 7L));
+diff --git a/src/test/java/com/aliyun/autowonder/harness/HarnessPreviewServiceTest.java b/src/test/java/com/aliyun/autowonder/harness/HarnessPreviewServiceTest.java
+index e4aebe4..bd1f0d7 100644
+--- a/src/test/java/com/aliyun/autowonder/harness/HarnessPreviewServiceTest.java
++++ b/src/test/java/com/aliyun/autowonder/harness/HarnessPreviewServiceTest.java
+@@ -33,7 +33,7 @@ class HarnessPreviewServiceTest {
+ 
+     @BeforeEach
+     void setUp() {
+-        when(launchOptions.requireCreatableClientKind("QODER_CLI")).thenReturn("QODER_CLI");
++        when(launchOptions.requireHarnessClientKind("QODER_CLI")).thenReturn("QODER_CLI");
+         onboarding = onboardingService.prepare(7L, 70L,
+                 Map.of("draft", Map.of("templateKey", "software-delivery"))).onboarding();
+     }
+diff --git a/src/test/java/com/aliyun/autowonder/mcp/McpToolServiceTest.java b/src/test/java/com/aliyun/autowonder/mcp/McpToolServiceTest.java
+index a3b1403..5700307 100644
+--- a/src/test/java/com/aliyun/autowonder/mcp/McpToolServiceTest.java
++++ b/src/test/java/com/aliyun/autowonder/mcp/McpToolServiceTest.java
+@@ -5969,11 +5969,16 @@ class McpToolServiceTest {
+         assertEquals(List.of("workspaceId", "agentId", "name", "clientKind"),
+                 schemaFor("autowonder.create_executor").get("required"));
+ 
+-        List<String> clientKinds = List.of("QODER_CLI", "QODER_CN_CLI");
++        List<String> clientKinds = List.of("QODER_CLI", "QODER_CN_CLI", "CLAUDE_CODE");
+         assertEquals(clientKinds, enumValues("autowonder.create_executor", "clientKind"));
+         assertEquals(clientKinds, enumValues("autowonder.get_executor_launch_options", "clientKind"));
+         // 历史缺类型执行器的恢复入口与创建入口共用同一套可创建类型枚举
+         assertEquals(clientKinds, enumValues("autowonder.update_executor_launch_config", "clientKind"));
++        // 初始化向导按 Qoder 模型目录为每个角色选模型，因此仍只接受 Qoder 系
++        for (String tool : List.of("autowonder.preview_workspace_initialization",
++                "autowonder.preview_harness_initialization")) {
++            assertEquals(List.of("QODER_CLI", "QODER_CN_CLI"), enumValues(tool, "clientKind"), tool);
++        }
+         List<String> memoryModes = List.of("platform", "provider-local", "none");
+         for (String tool : List.of("autowonder.create_executor",
+                 "autowonder.update_executor_launch_config")) {
+@@ -6225,13 +6230,13 @@ class McpToolServiceTest {
+ 
+     @Test
+     @SuppressWarnings("unchecked")
+-    void listExecutorClientKindsOffersOnlyTheCreatableQoderFamily() {
++    void listExecutorClientKindsOffersTheCreatableQoderFamilyAndClaudeCode() {
+         List<SelectOptionVO> kinds =
+                 (List<SelectOptionVO>) call(principal, "autowonder.list_executor_client_kinds", Map.of());
+ 
+-        assertEquals(List.of("QODER_CLI", "QODER_CN_CLI"),
++        assertEquals(List.of("QODER_CLI", "QODER_CN_CLI", "CLAUDE_CODE"),
+                 kinds.stream().map(SelectOptionVO::getValue).toList());
+-        assertEquals(List.of("Qoder CLI", "Qoder CLI CN"),
++        assertEquals(List.of("Qoder CLI", "Qoder CLI CN", "Claude Code"),
+                 kinds.stream().map(SelectOptionVO::getLabel).toList());
+         verifyNoInteractions(executorService);
+     }
+@@ -6265,10 +6270,10 @@ class McpToolServiceTest {
+     @Test
+     void getExecutorLaunchOptionsRejectsClientKindsThePageHides() {
+         BizException exception = assertThrows(BizException.class, () -> call(principal,
+-                "autowonder.get_executor_launch_options", Map.of("clientKind", "CLAUDE_CODE")));
++                "autowonder.get_executor_launch_options", Map.of("clientKind", "CODEX_CLI")));
+ 
+         assertEquals("27003", exception.getCode());
+-        assertTrue(exception.getMessage().contains("clientKind 仅支持 QODER_CLI/QODER_CN_CLI"));
++        assertTrue(exception.getMessage().contains("clientKind 仅支持 QODER_CLI/QODER_CN_CLI/CLAUDE_CODE"));
+         verifyNoInteractions(providerModelCatalogService);
+     }
+ 
+@@ -6332,7 +6337,6 @@ class McpToolServiceTest {
+     void createExecutorRejectsNonCreatableClientKinds() {
+         McpAccessTokenService.Principal admin = principal(WorkspaceAccessLevel.ADMIN);
+         List<Map<String, Object>> cases = List.of(
+-                Map.of("agentId", 5L, "name", "n", "clientKind", "CLAUDE_CODE"),
+                 Map.of("agentId", 5L, "name", "n", "clientKind", "CODEX_CLI"),
+                 Map.of("agentId", 5L, "name", "n", "clientKind", "CURSOR_CLI"));
+ 
+@@ -6722,7 +6726,7 @@ class McpToolServiceTest {
+ 
+         List<SelectOptionVO> kinds =
+                 (List<SelectOptionVO>) call(admin, "autowonder.list_executor_client_kinds", Map.of());
+-        assertEquals(List.of("QODER_CLI", "QODER_CN_CLI"),
++        assertEquals(List.of("QODER_CLI", "QODER_CN_CLI", "CLAUDE_CODE"),
+                 kinds.stream().map(SelectOptionVO::getValue).toList());
+     }
+ 
+-- 
+2.39.5 (Apple Git-154)
+
